@@ -2635,14 +2635,162 @@
       triggerCelebration();
     }
 
-    /* Browser Vietnamese Speech Narration */
-    function stopSpeak() {
-      try { window.speechSynthesis?.cancel(); } catch {}
-      isSpeaking = false;
+    /* Dual-Layer Cross-Platform Vietnamese Narration (Zalo/FB WebView + Android Chrome + iOS Safari + PC) */
+    let ttsSessionId = 0;
+    let ttsVoicesCache = [];
+    let ttsCurrentUtter = null;
+    let ttsSpeakTimer = null;
+    let ttsWatchdogTimer = null;
+    let ttsHeartbeatTimer = null;
+    let ttsCloudChunks = [];
+    let ttsCloudIdx = 0;
+
+    const sharedTtsAudio = new Audio();
+    sharedTtsAudio.preload = "auto";
+    try { sharedTtsAudio.referrerPolicy = "no-referrer"; } catch {}
+    sharedTtsAudio.setAttribute("referrerpolicy", "no-referrer");
+
+    function loadTtsVoices() {
+      try {
+        if ("speechSynthesis" in window && window.speechSynthesis.getVoices) {
+          const v = window.speechSynthesis.getVoices();
+          if (Array.isArray(v) && v.length > 0) ttsVoicesCache = v;
+        }
+      } catch {}
+      return ttsVoicesCache;
+    }
+    if ("speechSynthesis" in window) {
+      loadTtsVoices();
+      try { window.speechSynthesis.onvoiceschanged = loadTtsVoices; } catch {}
+      try { window.speechSynthesis.addEventListener?.("voiceschanged", loadTtsVoices); } catch {}
+      setTimeout(loadTtsVoices, 300);
+      setTimeout(loadTtsVoices, 1000);
+    }
+
+    function splitTtsChunks(rawText, maxLen) {
+      const limit = maxLen || 160;
+      const clean = String(rawText || "")
+        .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}]/gu, " ")
+        .replace(/vs\.?/gi, "tương phản với")
+        .replace(/\bxAI\b/g, "ích A I")
+        .replace(/\bSĐT\b/g, "Số điện thoại")
+        .replace(/\bĐT\b/g, "Điện thoại")
+        .replace(/0834\s*13\s*33\s*44|0834133344/g, "0 8 3 4, 1 3 3, 3 4 4")
+        .replace(/\s+/g, " ")
+        .trim();
+      if (!clean) return [];
+      const sentences = clean.split(/(?<=[.!?;:\n])\s+/).filter(Boolean);
+      const out = [];
+      for (const s of sentences) {
+        if (s.length <= limit) { out.push(s); continue; }
+        const parts = s.split(/,\s*/);
+        let buf = "";
+        for (const p of parts) {
+          if (!p) continue;
+          const cand = buf ? (buf + ", " + p) : p;
+          if (cand.length <= limit) {
+            buf = cand;
+          } else {
+            if (buf) out.push(buf);
+            if (p.length <= limit) {
+              buf = p;
+            } else {
+              const words = p.split(/\s+/);
+              let wb = "";
+              for (const w of words) {
+                const wc = wb ? (wb + " " + w) : w;
+                if (wc.length <= limit) { wb = wc; }
+                else { if (wb) out.push(wb); wb = w.slice(0, limit); }
+              }
+              buf = wb;
+            }
+          }
+        }
+        if (buf) out.push(buf);
+      }
+      return out;
+    }
+
+    function setSpeakBtnUI(active) {
       const b1 = document.getElementById("btnSpeak");
       const b2 = document.getElementById("quickSpeakBtn");
-      if (b1) b1.textContent = "▶ Đọc Trang";
-      if (b2) b2.textContent = "🔊 Nghe Giảng";
+      if (b1) b1.textContent = active ? "⏹ Dừng Đọc" : "▶ Đọc Trang";
+      if (b2) b2.textContent = active ? "⏹ Đang Đọc..." : "🔊 Nghe Giảng";
+    }
+
+    function clearTtsTimers() {
+      if (ttsSpeakTimer) { clearTimeout(ttsSpeakTimer); ttsSpeakTimer = null; }
+      if (ttsWatchdogTimer) { clearTimeout(ttsWatchdogTimer); ttsWatchdogTimer = null; }
+      if (ttsHeartbeatTimer) { clearInterval(ttsHeartbeatTimer); ttsHeartbeatTimer = null; }
+    }
+
+    function stopSpeak() {
+      ttsSessionId++;
+      clearTtsTimers();
+      isSpeaking = false;
+      ttsCurrentUtter = null;
+      ttsCloudChunks = [];
+      ttsCloudIdx = 0;
+      try {
+        sharedTtsAudio.onended = null;
+        sharedTtsAudio.onerror = null;
+        sharedTtsAudio.pause();
+        sharedTtsAudio.removeAttribute("src");
+        sharedTtsAudio.load();
+      } catch {}
+      try {
+        if ("speechSynthesis" in window && (window.speechSynthesis.speaking || window.speechSynthesis.pending)) {
+          window.speechSynthesis.cancel();
+        }
+      } catch {}
+      setSpeakBtnUI(false);
+    }
+
+    function playCloudTtsQueue(chunks, session) {
+      if (session !== ttsSessionId || !isSpeaking) return;
+      ttsCloudChunks = chunks;
+      ttsCloudIdx = 0;
+
+      function playNext() {
+        if (session !== ttsSessionId || !isSpeaking) return;
+        if (ttsCloudIdx >= ttsCloudChunks.length) {
+          stopSpeak();
+          return;
+        }
+        const chunk = ttsCloudChunks[ttsCloudIdx];
+        const url = "https://translate.google.com/translate_tts?ie=UTF-8&tl=vi&client=tw-ob&q=" + encodeURIComponent(chunk);
+        sharedTtsAudio.onended = function() {
+          if (session !== ttsSessionId || !isSpeaking) return;
+          ttsCloudIdx++;
+          playNext();
+        };
+        sharedTtsAudio.onerror = function() {
+          if (session !== ttsSessionId || !isSpeaking) return;
+          ttsCloudIdx++;
+          if (ttsCloudIdx < ttsCloudChunks.length) {
+            playNext();
+          } else {
+            stopSpeak();
+            showToast("Nếu chưa nghe thấy tiếng, chị bấm ⋮ chọn Mở bằng Chrome hoặc Safari nhé!");
+          }
+        };
+        try {
+          sharedTtsAudio.src = url;
+          sharedTtsAudio.playbackRate = 1.0;
+          const pr = sharedTtsAudio.play();
+          if (pr && typeof pr.catch === "function") {
+            pr.catch(function() {
+              if (session === ttsSessionId) {
+                stopSpeak();
+                showToast("Hãy chạm lại nút Nghe Giảng (hoặc mở bằng Chrome / Safari) để bật âm thanh.");
+              }
+            });
+          }
+        } catch {
+          stopSpeak();
+        }
+      }
+      playNext();
     }
 
     function speakItem(idx) {
@@ -2653,24 +2801,101 @@
 
     function toggleSpeak() {
       if (isSpeaking) { stopSpeak(); return; }
-      if (!("speechSynthesis" in window)) {
-        showToast("Trình duyệt hiện tại không hỗ trợ đọc giọng nói trực tiếp.");
+
+      const item = ITEMS[currentIdx];
+      const spoken = `Trang ${item.index}. ${item.title}. Ở lối mòn cũ: ${item.left_quote}. Ở góc nhìn An Nhiên: ${item.right_quote}. Đúc kết: ${item.coach_insight}`;
+      const chunks = splitTtsChunks(spoken, 160);
+      if (!chunks.length) return;
+
+      ttsSessionId++;
+      const mySession = ttsSessionId;
+      clearTtsTimers();
+      isSpeaking = true;
+      setSpeakBtnUI(true);
+
+      const ua = navigator.userAgent || "";
+      const isInAppWebView = /Zalo|FBAN|FBAV|Messenger|Instagram|Line|MicroMessenger/i.test(ua);
+      const hasSpeechApi = ("speechSynthesis" in window) && (typeof SpeechSynthesisUtterance !== "undefined");
+
+      // In Zalo/Facebook WebView or browsers without Web Speech API: play Cloud Vietnamese MP3 directly in user tap!
+      if (!hasSpeechApi || isInAppWebView) {
+        playCloudTtsQueue(chunks, mySession);
         return;
       }
-      const item = ITEMS[currentIdx];
-      const spoken = `Trang ${item.index}. ${item.title.replace(/vs\.?/gi, "tương phản với")}. Ở lối mòn cũ: ${item.left_quote}. Ở góc nhìn An Nhiên: ${item.right_quote}. Đúc kết: ${item.coach_insight}`;
-      const u = new SpeechSynthesisUtterance(spoken);
-      u.lang = "vi-VN";
-      u.rate = 0.96;
-      const voices = window.speechSynthesis.getVoices?.() || [];
-      const viVoice = voices.find(v => /vi/i.test(v.lang));
-      if (viVoice) u.voice = viVoice;
-      u.onend = stopSpeak;
-      u.onerror = stopSpeak;
-      isSpeaking = true;
-      document.getElementById("btnSpeak").textContent = "⏹ Dừng Đọc";
-      document.getElementById("quickSpeakBtn").textContent = "⏹ Đang Đọc...";
-      window.speechSynthesis.speak(u);
+
+      // Standard mobile/PC browser: use Android-safe chunked SpeechSynthesis + automatic 1.6s Cloud MP3 fallback
+      const voices = loadTtsVoices();
+      const viVoice = voices.find(v => /^vi([-_]|$)/i.test(v.lang || "")) || voices.find(v => /vi/i.test(v.lang || "")) || null;
+
+      try {
+        if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+          window.speechSynthesis.cancel();
+        }
+      } catch {}
+
+      let idx = 0;
+      let startedOnce = false;
+
+      ttsHeartbeatTimer = setInterval(function() {
+        if (mySession === ttsSessionId && isSpeaking) {
+          try { if (window.speechSynthesis.paused) window.speechSynthesis.resume(); } catch {}
+        }
+      }, 3500);
+
+      function speakNextNative() {
+        if (mySession !== ttsSessionId || !isSpeaking) return;
+        if (idx >= chunks.length) { stopSpeak(); return; }
+
+        const u = new SpeechSynthesisUtterance(chunks[idx]);
+        u.lang = "vi-VN";
+        u.rate = 0.96;
+        if (viVoice) { try { u.voice = viVoice; } catch {} }
+
+        u.onstart = function() {
+          startedOnce = true;
+          if (ttsWatchdogTimer) { clearTimeout(ttsWatchdogTimer); ttsWatchdogTimer = null; }
+        };
+        u.onend = function() {
+          if (mySession !== ttsSessionId || !isSpeaking) return;
+          idx++;
+          speakNextNative();
+        };
+        u.onerror = function(ev) {
+          if (mySession !== ttsSessionId || !isSpeaking) return;
+          if (ev && (ev.error === "canceled" || ev.error === "interrupted")) return;
+          if (!startedOnce) {
+            clearTtsTimers();
+            playCloudTtsQueue(chunks, mySession);
+          } else {
+            idx++;
+            speakNextNative();
+          }
+        };
+        ttsCurrentUtter = u;
+
+        if (idx === 0) {
+          ttsWatchdogTimer = setTimeout(function() {
+            if (mySession === ttsSessionId && isSpeaking && !startedOnce) {
+              try { if (window.speechSynthesis.speaking || window.speechSynthesis.pending) window.speechSynthesis.cancel(); } catch {}
+              clearTtsTimers();
+              playCloudTtsQueue(chunks, mySession);
+            }
+          }, 1600);
+        }
+
+        ttsSpeakTimer = setTimeout(function() {
+          if (mySession !== ttsSessionId || !isSpeaking) return;
+          try {
+            if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+            window.speechSynthesis.speak(u);
+          } catch {
+            clearTtsTimers();
+            playCloudTtsQueue(chunks, mySession);
+          }
+        }, 95);
+      }
+
+      speakNextNative();
     }
 
     /* Gentle Golden Particle Celebration */
